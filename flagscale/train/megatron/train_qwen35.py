@@ -106,6 +106,10 @@ if getattr(cur_platform, "_name", None) == "musa":
     # MUSA RMSNorm ignores zero_centered_gamma (Qwen3.5 uses it everywhere).
     apply_musa_te_rmsnorm_zero_centered_patch()
     apply_musa_gdn_patch()
+    # Opt-in GDN glue fusions (FLAGSCALE_GDN_GVA, FLAGSCALE_GDN_FUSED_GATED_NORM).
+    from patches.musa_gdn_fused import apply_musa_gdn_fused_patch
+
+    apply_musa_gdn_fused_patch()
     apply_musa_te_extra_state_patch()
     # MoE (Qwen3.6): MUSA TE GroupedLinear imports musa_patch.mem_utils, and the
     # alltoall dispatcher's uneven reduce-scatter (expert TP > 1) fails on flagcx.
@@ -113,6 +117,23 @@ if getattr(cur_platform, "_name", None) == "musa":
 
     apply_musa_te_grouped_linear_patch()
     apply_musa_uneven_reduce_scatter_patch()
+    # Opt-in: one index_select instead of split + cat over every
+    # (EP rank, local expert) chunk in the alltoall dispatcher (bit-identical).
+    if os.environ.get("FLAGSCALE_MUSA_MOE_GATHER_SORT", "0") == "1":
+        from patches.musa_moe_sort_chunks import apply_musa_moe_sort_chunks_patch
+
+        apply_musa_moe_sort_chunks_patch()
+    # Opt-in (FLAGSCALE_MOE_DEDUP_A2A=1): send each token once per EP rank
+    # instead of once per expert; must run before the model is built.
+    from patches.moe_dedup_alltoall import apply_moe_dedup_alltoall_patch
+
+    apply_moe_dedup_alltoall_patch()
+    # Opt-in: gather + fp32 sum instead of scatter_add in the dispatcher
+    # combine (no token dropping; backward bit-identical).
+    if os.environ.get("FLAGSCALE_MUSA_MOE_GATHER_UNPERMUTE", "0") == "1":
+        from patches.musa_moe_unpermute import apply_musa_moe_unpermute_patch
+
+        apply_musa_moe_unpermute_patch()
     apply_musa_large_head_dim_attn_patch()
     # Megatron's jit_fuser is a no-op off CUDA; opt in to fused triton SwiGLU.
     if os.environ.get("FLAGSCALE_MUSA_TRITON_SWIGLU", "0") == "1":
@@ -129,12 +150,29 @@ if getattr(cur_platform, "_name", None) == "musa":
     # Required for correctness with tp_comm_overlap (no-op without userbuffers).
     apply_musa_ub_saved_ln_out_fix()
     apply_chunked_cross_entropy_patch()
+    # Opt-in: same contract and memory as the chunked CE, one triton kernel per
+    # pass (fp32 math; matches it to fp32 summation order). Overrides chunked CE.
+    if os.environ.get("FLAGSCALE_TRITON_CE", "0") == "1":
+        from patches.triton_cross_entropy import apply_triton_cross_entropy_patch
+
+        apply_triton_cross_entropy_patch()
+    # Opt-in (FLAGSCALE_FUSED_OUTPUT_CE=1): output projection + CE in row chunks,
+    # the full logits tensor is never materialized (needed for seq 32k at TP1).
+    from patches.fused_output_ce import apply_fused_output_ce_patch
+
+    apply_fused_output_ce_patch()
 
 # Opt-in (FLAGSCALE_FP8_DEDUP_RECOMPUTE_AMAX=1): one fwd + one bwd FP8 amax
 # reduction per microbatch instead of one per te_checkpoint recompute region.
 from patches.fp8_recompute_amax import apply_fp8_recompute_amax_dedup_patch
 
 apply_fp8_recompute_amax_dedup_patch()
+
+# Debug: log params whose DDP hook sees grad None under overlap_grad_reduce.
+if os.environ.get("FLAGSCALE_DDP_NONE_GRAD_DEBUG", "0") == "1":
+    from patches.ddp_none_grad_debug import apply_ddp_none_grad_debug_patch
+
+    apply_ddp_none_grad_debug_patch()
 ######### FlagScale End #########
 
 from tools.datasets.qwenvl.data.dataset_helpers import TaskEncoder, print_error_handler

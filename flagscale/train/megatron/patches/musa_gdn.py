@@ -463,6 +463,42 @@ def _drop_fla_autotune_configs(kernel, predicate):
     tuner.configs = kept
 
 
+def _apply_fla_musa_configs():
+    """Pin the hot fla GDN kernels to configs swept on MTT S5000 (opt-in,
+    FLAGSCALE_FLA_MUSA_CONFIGS=1).
+
+    fla's autotune lists target NVIDIA (mostly 2-4 warps); on MUSA the
+    recurrent kernels run 1.5-4x faster with 8-16 warps. Swept 2026-11-25 at
+    B=4, T=2048, H=HV=32, K=V=128, chunk 64 (fwd+bwd per kernel, ms):
+    bwd_dhu 5.71 -> 1.32, wy_repr_bwd 4.88 -> 1.66, fwd_h 2.20 -> 1.43,
+    dqkwg 2.42 -> 1.60, kkt_solve 3.58 -> 2.90. All but kkt_solve give
+    bit-identical outputs; kkt_solve BK=16 only changes the fp32 K@K^T
+    accumulation order. Pinning (instead of extending the lists) skips
+    autotuning, which on MUSA can abort the process on some configs.
+    """
+    import triton
+    from fla.ops.common import chunk_delta_h, chunk_o
+    from fla.ops.gated_delta_rule import chunk_fwd, wy_fast
+
+    pinned = [
+        (chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64, {"BV": 64}, 8, 1),
+        (chunk_delta_h.chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64, {"BV": 32}, 8, 1),
+        (wy_fast.prepare_wy_repr_bwd_kernel, {}, 8, 3),
+        (chunk_o.chunk_bwd_kernel_dqkwg, {}, 16, 3),
+        (chunk_fwd.chunk_gated_delta_rule_fwd_kkt_solve_kernel, {"BK": 16}, 4, 1),
+        # 0.465 -> 0.330 ms, bit-identical
+        (chunk_o.chunk_fwd_kernel_o, {"BK": 64, "BV": 128}, 16, 2),
+    ]
+    for kernel, kwargs, num_warps, num_stages in pinned:
+        tuner = kernel
+        while not hasattr(tuner, "configs"):
+            tuner = tuner.fn
+        tuner.configs = [triton.Config(kwargs, num_warps=num_warps, num_stages=num_stages)]
+        if hasattr(tuner, "cache"):
+            tuner.cache.clear()
+    print("[FlagScale][MUSA] Pinned fla GDN kernel configs swept on MTT S5000.")
+
+
 def _apply_fla_gdn(gdn):
     """Use fla's triton GDN kernels (triton in the MUSA image has a MUSA driver).
 
@@ -476,6 +512,8 @@ def _apply_fla_gdn(gdn):
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
     _drop_fla_autotune_configs(chunk_o.chunk_bwd_kernel_dqkwg, lambda c: c.num_warps < 4)
+    if os.environ.get("FLAGSCALE_FLA_MUSA_CONFIGS", "0") == "1":
+        _apply_fla_musa_configs()
     gdn.causal_conv1d = causal_conv1d
     gdn.l2norm = l2norm
     gdn.chunk_gated_delta_rule = chunk_gated_delta_rule

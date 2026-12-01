@@ -26,6 +26,8 @@ Its ``flash_attn_varlen_func`` is also wrong for more than one packed segment
 go through per-segment SDPA.
 """
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -71,6 +73,30 @@ def _sdpa_bshd(q, k, v, dropout_p, softmax_scale, causal):
     return out.transpose(1, 2).contiguous()
 
 
+# Opt-in: causal head_dim > 192 attention through fla's triton flash attention
+# (O(s) memory, GQA without repeat_interleave) with S5000-tuned launch configs
+# (patches/musa_fla_attn.py). The SDPA fallback materializes [b, h, s, s] scores,
+# which does not fit at s=32768.
+_USE_FLA_ATTN = os.environ.get("FLAGSCALE_MUSA_FLA_ATTN", "0") == "1"
+# See musa_fla_attn.cached_parallel_attn.
+_FLA_ATTN_RECOMPUTE_CACHE = os.environ.get("FLAGSCALE_FLA_ATTN_RECOMPUTE_CACHE", "0") == "1"
+
+
+def _fla_attn_bshd(q, k, v, softmax_scale):
+    from fla.ops.attn.parallel import parallel_attn
+
+    from flagscale.train.megatron.patches.musa_fla_attn import apply_musa_fla_attn_configs
+
+    apply_musa_fla_attn_configs()
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** -0.5
+    if _FLA_ATTN_RECOMPUTE_CACHE:
+        from flagscale.train.megatron.patches.musa_fla_attn import cached_parallel_attn
+
+        return cached_parallel_attn(q, k, v, softmax_scale)
+    return parallel_attn(q, k, v, scale=softmax_scale)
+
+
 def _check_unsupported(window_size, alibi_slopes, return_attn_probs, kwargs):
     # TE normalizes causal masks to (-1, 0); both mean "no sliding window".
     assert window_size in (None, (-1, -1), (-1, 0)), (
@@ -111,6 +137,8 @@ def _wrap_flash_attn_func(orig):
                 **kwargs,
             )
         _check_unsupported(window_size, alibi_slopes, return_attn_probs, kwargs)
+        if _USE_FLA_ATTN and causal and dropout_p == 0.0 and q.shape[1] == k.shape[1]:
+            return _fla_attn_bshd(q, k, v, softmax_scale)
         return _sdpa_bshd(q, k, v, dropout_p, softmax_scale, causal)
 
     return flash_attn_func
@@ -185,9 +213,11 @@ def apply_musa_large_head_dim_attn_patch():
 
     import transformer_engine.pytorch.attention as te_attn
 
-    if te_attn.flash_attn_func is not None:
+    # TE-FL keeps these in backends.py, not on the attention package; it runs
+    # with NVTE_FLASH_ATTN=0 here, so there is nothing to wrap.
+    if getattr(te_attn, "flash_attn_func", None) is not None:
         te_attn.flash_attn_func = _wrap_flash_attn_func(te_attn.flash_attn_func)
-    if te_attn.flash_attn_varlen_func is not None:
+    if getattr(te_attn, "flash_attn_varlen_func", None) is not None:
         te_attn.flash_attn_varlen_func = _wrap_flash_attn_varlen_func(
             te_attn.flash_attn_varlen_func
         )

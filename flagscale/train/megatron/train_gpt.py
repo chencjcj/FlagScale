@@ -85,6 +85,11 @@ if getattr(cur_platform, "_name", None) == "musa":
 
     apply_musa_te_layernorm_patch()
     apply_musa_hadamard_patch()
+
+    # MUSA TE GroupedLinear imports musa_patch.mem_utils in every MoE forward.
+    from patches.musa_gdn import apply_musa_te_grouped_linear_patch
+
+    apply_musa_te_grouped_linear_patch()
 ######### FlagScale End #########
 
 try:

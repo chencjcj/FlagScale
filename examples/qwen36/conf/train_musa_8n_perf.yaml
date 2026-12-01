@@ -1,0 +1,100 @@
+# Qwen3.6-35B-A3B multimodal training, 8 x 8 MTT S5000 (10.124.34.1-8),
+# throughput-tuned. Measured 2026-11-25 (run20_k6_dedup, real weights):
+# it3-20 43.9 TFLOP/s/GPU, ~8.1 s/step, loss 4.20 -> 2.71, 0 nan, max alloc 65.2 GB.
+# (Without the dedup dispatcher 42.4 / 60.6 GB; without pinned fla configs 38.0;
+#  without the CE/unpermute patches, blk32: 35.1.)
+#
+# Same model and data as train_musa.yaml; differences:
+#   * PP1 EP8 (needs a PP1 EP8 checkpoint, e.g. hf2meg with 35b_a3b_musa_pp1ep8),
+#     gbs 512, mbs 4, block recompute of 30/40 decoder layers.
+#   * bf16 grad reduce, aux_loss (per-micro-batch balance) instead of global_aux_loss.
+#   * triton vocab-parallel CE (patches/triton_cross_entropy.py, fp32 math),
+#     one-index_select MoE chunk sort (bit-identical) and gather + fp32-sum MoE
+#     unpermute (patches/musa_moe_unpermute.py, backward bit-identical).
+#   * fla GDN kernels pinned to configs swept on S5000 (FLAGSCALE_FLA_MUSA_CONFIGS,
+#     patches/musa_gdn.py; fla GDN fwd+bwd 22.7 -> 11.2 ms per layer).
+#   * rank-deduplicated alltoall dispatcher (FLAGSCALE_MOE_DEDUP_A2A,
+#     patches/moe_dedup_alltoall.py): each token sent once per EP rank, ~34% fewer
+#     a2a bytes; same expert inputs, combine differs only by bf16 summation order.
+#   * no per-step device syncs from timers / params norm / zeros-in-grad; manual gc.
+#
+# Run:
+#   QWEN36_OUTPUT_DIR=... QWEN36_MM_LOAD=<pp1ep8 ckpt> \
+#   python run.py --config-path ./examples/qwen36/conf --config-name train_musa_8n_perf action=run
+# Paths default to the ones used for the measurement; override with the env vars.
+defaults:
+  - train: 35b_a3b_musa
+  - _self_
+
+experiment:
+  exp_name: qwen36_35b_a3b_musa_8n_perf
+  exp_dir: ${oc.env:QWEN36_OUTPUT_DIR,./outputs/qwen36_35b_a3b_musa_8n_perf}
+  task:
+    type: train
+    backend: megatron
+    entrypoint: ./flagscale/train/megatron/train_qwen35.py
+  runner:
+    nnodes: 8
+    nproc_per_node: 8
+    hostfile: ${oc.env:QWEN36_HOSTFILE,/workspace/outputs/qwen36_35b_a3b_8n/hostfile.txt}
+    per_node_task: false
+    no_shared_fs: false
+    rdzv_backend: static
+    ssh_port: 2222
+  envs:
+    CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+    CUDA_DEVICE_MAX_CONNECTIONS: 1
+    MCCL_TOPO_ENHANCE: "0"
+    HYDRA_FULL_ERROR: "1"
+    OMP_NUM_THREADS: 4
+    FLAGSCALE_MUSA_GDN_IMPL: fla
+    FLAGSCALE_MUSA_TRITON_SWIGLU: "1"
+    PYTORCH_MUSA_ALLOC_CONF: expandable_segments:True
+    PYTHONPATH: ${oc.env:QWEN36_FLA_PATH,/workspace/fla_pkg}:/workspace/FlagScale:/workspace/FlagScale/flagscale/train
+    GLOO_SOCKET_IFNAME: bond0
+    MCCL_SOCKET_IFNAME: bond0
+    MUSA_EXECUTION_TIMEOUT: 1800000
+    FLAGSCALE_CHUNKED_CE: 1
+    FLAGSCALE_MUSA_MOE_GATHER_SORT: 1
+    FLAGSCALE_MUSA_MOE_GATHER_UNPERMUTE: 1
+    FLAGSCALE_TRITON_CE: 1
+    FLAGSCALE_FLA_MUSA_CONFIGS: 1
+    FLAGSCALE_MOE_DEDUP_A2A: 1
+
+action: run
+
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra
+
+train:
+  system:
+    pipeline_model_parallel_size: 1
+    expert_model_parallel_size: 8
+    manual_gc: true
+    manual_gc_interval: 10
+    precision:
+      accumulate_allreduce_grads_in_fp32: false
+      grad_reduce_in_bf16: true
+    logging:
+      timing_log_level: 0
+      log_params_norm: false
+      log_num_zeros_in_grad: false
+    checkpoint:
+      load: ${oc.env:QWEN36_MM_LOAD,/workspace/outputs/qwen36_35b_a3b_8n/ckpt_pp1ep8}
+  model:
+    train_iters: 20
+    micro_batch_size: 4
+    global_batch_size: 512
+    moe_router_load_balancing_type: aux_loss
+    cross_entropy_loss_fusion: true
+    cross_entropy_fusion_impl: native
+    recompute:
+      recompute_granularity: full
+      recompute_method: block
+      recompute_num_layers: 30
+  data:
+    data_path: ${oc.env:QWEN36_MM_DATA_PATH,/workspace/qwen35_data/energon_5k/wds-1}
+    vision_root: ${oc.env:QWEN36_MM_VISION_ROOT,/workspace/qwen35_data/images}
+    tokenizer:
+      tokenizer_path: ${oc.env:QWEN36_HF_PATH,/workspace/Qwen3.6-35B-A3B}
