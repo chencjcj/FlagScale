@@ -314,6 +314,11 @@ from megatron.plugin_flagscale import register_overrides
 
 register_overrides()
 
+# Patch third-party libraries for the current platform (e.g. Transformer-Engine on
+# MUSA) before any model is built.
+if hasattr(cur_platform, "apply_runtime_patches"):
+    cur_platform.apply_runtime_patches()
+
 _fs_straggler_detector = None
 
 
@@ -1709,7 +1714,7 @@ def pretrain(
 
         print_datetime('after training is done')
 
-        if not args.auto_tune:
+        if not args.auto_tune and not args.no_save_at_end:  # FlagScale Modify
             if not cfg_container.validation.skip_train and cfg_container.checkpoint.save and iteration != 0 and iteration % cfg_container.checkpoint.save_interval != 0:
                 save_checkpoint_and_time(
                     iteration,

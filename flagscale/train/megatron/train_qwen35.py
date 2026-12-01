@@ -129,6 +129,11 @@ def model_provider(
     # Qwen3.5 uses zero-centered gamma for RMSNorm; override if needed
     # (core_transformer_config_from_args may be affected by apply_layernorm_1p)
     config.layernorm_zero_centered_gamma = getattr(args, 'layernorm_zero_centered_gamma', True)
+    # FlagScale: tp_only_amax_red is excluded from the CLI; opt in via env to
+    # reduce FP8 amaxes over TP only (intra-node) instead of TP x DP.
+    if os.environ.get("FLAGSCALE_FP8_TP_ONLY_AMAX_RED", "0") == "1":
+        config.tp_only_amax_red = True
+        print_rank_0("FP8: amax reduction restricted to the tensor-parallel group.")
     use_te = args.transformer_impl == "transformer_engine"
     if not use_te:
         raise NotImplementedError("Qwen3.5 model is only implemented with TransformerEngine!")
