@@ -1,0 +1,190 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Qwen3.6-27B multimodal throughput: 4 x 8 MTT S5000, TP4/PP1/DP8.
+# BF16 with delayed hybrid FP8, sequence 8192, MBS2/GBS256, frozen ViT,
+# full block recompute of 46 layers. Qwen3.6-27B measured 150.8 TFLOP/s/GPU
+# and 73.8 s/step over steps 11-25 (2026-12-02); training completed but
+# distributed shutdown reported an MCCL error. This is a short performance run,
+# not a convergence recipe; adjust train_iters, LR schedule and checkpoint saving
+# for production training. Requires the paired Megatron-LM-FL MUSA plugin.
+# Set QWEN36_HOSTFILE, QWEN36_HF_PATH, QWEN36_LOAD (TP4/PP1 checkpoint),
+# QWEN36_DATA_PATH (Energon data) and QWEN36_VISION_ROOT.
+# Optional: QWEN36_OUTPUT_DIR, QWEN36_FLA_PATH, FLAGSCALE_HOME, MEGATRON_HOME.
+# Keep MEGATRON_HOME last in PYTHONPATH, after the FlagScale training overlay.
+# train_qwen35.py is the shared Qwen3.5/3.6 implementation, not a model selection.
+# python run.py --config-path ./examples/qwen36/conf \
+#   --config-name train_27b_musa_4n_perf action=run
+experiment:
+  exp_name: qwen36_27b_musa_4n_perf
+  exp_dir: ${oc.env:QWEN36_OUTPUT_DIR,./outputs/qwen36_27b_musa_4n_perf}
+  task:
+    type: train
+    backend: megatron
+    entrypoint: ./flagscale/train/megatron/train_qwen35.py
+  runner:
+    nnodes: 4
+    nproc_per_node: 8
+    hostfile: ${oc.env:QWEN36_HOSTFILE}
+    per_node_task: false
+    no_shared_fs: false
+    rdzv_backend: static
+    ssh_port: 2222
+  envs:
+    CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+    CUDA_DEVICE_MAX_CONNECTIONS: 1
+    MCCL_TOPO_ENHANCE: '0'
+    HYDRA_FULL_ERROR: '1'
+    OMP_NUM_THREADS: 4
+    PYTORCH_MUSA_ALLOC_CONF: expandable_segments:True
+    PYTHONPATH: ${oc.env:QWEN36_FLA_PATH,/workspace/fla_pkg}:${oc.env:FLAGSCALE_HOME,/workspace/FlagScale}:${oc.env:FLAGSCALE_HOME,/workspace/FlagScale}/flagscale/train:${oc.env:MEGATRON_HOME,/workspace/Megatron-LM-FL}
+    MG_FL_MUSA_FP8_DEDUP_RECOMPUTE_AMAX: 1
+    FLAGSCALE_FP8_TP_ONLY_AMAX_RED: 1
+    FLAGSCALE_BLOCK_RECOMPUTE_CORE_ATTN: 1
+    MUSA_EXECUTION_TIMEOUT: 1800000
+    GLOO_SOCKET_IFNAME: bond0
+action: run
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra
+train:
+  system:
+    vision_ration: 0.1
+    num_workers: 4
+    calculate_per_token_loss: true
+    tensor_model_parallel_size: 4
+    pipeline_model_parallel_size: 1
+    context_parallel_size: 1
+    use_flash_attn: false
+    use_distributed_optimizer: true
+    sequence_parallel: true
+    tp_comm_overlap: false
+    overlap_grad_reduce: false
+    overlap_param_gather: false
+    use_mcore_models: true
+    transformer_impl: transformer_engine
+    use_te: true
+    precision:
+      bf16: true
+      attention_softmax_in_fp32: true
+      accumulate_allreduce_grads_in_fp32: false
+      grad_reduce_in_bf16: true
+      fp8_format: hybrid
+      fp8_recipe: delayed
+      fp8_amax_history_len: 1024
+      fp8_amax_compute_algo: max
+    logging:
+      log_interval: 1
+      log_throughput: true
+      timing_log_level: 2
+      timing_log_option: minmax
+      logging_level: 20
+      log_memory_interval: 1
+    checkpoint:
+      save_interval: 10000
+      ckpt_format: torch
+      load: ${oc.env:QWEN36_LOAD}
+      save: ${experiment.exp_dir}/checkpoints
+      no_save_at_end: true
+  model:
+    kv_channels: 256
+    qk_layernorm: true
+    attention_backend: unfused
+    disable_bias_linear: true
+    num_layers: 64
+    hidden_size: 5120
+    ffn_hidden_size: 17408
+    num_attention_heads: 24
+    num_query_groups: 4
+    seq_length: 8192
+    max_padding_length: 8192
+    enable_variable_seq_lengths: false
+    max_position_embeddings: 262144
+    swiglu: true
+    normalization: RMSNorm
+    norm_epsilon: 1.0e-06
+    init_method_std: 0.02
+    attention_dropout: 0.0
+    hidden_dropout: 0.0
+    clip_grad: 1.0
+    train_iters: 25
+    eval_iters: 0
+    eval_interval: 1000
+    micro_batch_size: 2
+    global_batch_size: 256
+    allow_missing_vision_projection_checkpoint: false
+    apply_layernorm_1p: false
+    group_query_attention: true
+    no_masked_softmax_fusion: true
+    untie_embeddings_and_output_weights: true
+    position_embedding_type: mrope
+    rotary_percent: 0.25
+    rotary_base: 10000000
+    rotary_seq_len_interpolation_factor: 1
+    no_rope_fusion: true
+    mrope_section:
+    - 11
+    - 11
+    - 10
+    eod_mask_loss: false
+    patch_size: 16
+    freeze_LM: false
+    freeze_ViT: true
+    disable_vision_class_token: true
+    vision_recompute_activations: true
+    recompute:
+      recompute_granularity: full
+      recompute_method: block
+      recompute_num_layers: 46
+    seed: 42
+    experimental_attention_variant: gated_delta_net
+    linear_attention_freq: 4
+    linear_conv_kernel_dim: 4
+    linear_key_head_dim: 128
+    linear_value_head_dim: 128
+    linear_num_key_heads: 16
+    linear_num_value_heads: 48
+    layernorm_zero_centered_gamma: true
+    attention_output_gate: true
+    vision_num_layers: 27
+    vision_hidden_size: 1152
+    vision_ffn_hidden_size: 4304
+    vision_num_attention_heads: 16
+    mtp_num_layers: 1
+    optimizer:
+      weight_decay: 0.1
+      adam_beta1: 0.9
+      adam_beta2: 0.999
+      lr_scheduler:
+        lr: 1.0e-05
+        min_lr: 1.0e-06
+        lr_warmup_fraction: 0.03
+        lr_decay_style: cosine
+    te_fl_prefer: vendor
+    enable_flag_gems: false
+    distributed_backend: mccl
+    cross_entropy_loss_fusion: true
+    cross_entropy_fusion_impl: native
+  data:
+    no_use_system_prompt: true
+    vocab_size: 248320
+    data_path: ${oc.env:QWEN36_DATA_PATH}
+    vision_root: ${oc.env:QWEN36_VISION_ROOT}
+    dataloader_type: external
+    split: 100,0,0
+    tokenizer:
+      tokenizer_type: Qwen2VLTokenizer
+      tokenizer_path: ${oc.env:QWEN36_HF_PATH}
+      extra_vocab_size: 0
+      make_vocab_size_divisible_by: 64
