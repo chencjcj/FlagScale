@@ -92,6 +92,17 @@ from flagscale.models.megatron.qwen3_vl.layer_specs import get_qwen3vl_vision_mo
 from megatron.plugin.platform import get_platform
 cur_platform = get_platform()
 
+######### FlagScale Begin #########
+from flagscale.train.megatron.patches import apply_common_patches
+
+if getattr(cur_platform, "_name", None) == "musa":
+    from flagscale.train.megatron.patches import apply_musa_qwen35_patches
+
+    apply_musa_qwen35_patches()
+
+apply_common_patches()
+######### FlagScale End #########
+
 from tools.datasets.qwenvl.data.dataset_helpers import TaskEncoder, print_error_handler
 
 IGNORE_IDX = -100
@@ -129,6 +140,11 @@ def model_provider(
     # Qwen3.5 uses zero-centered gamma for RMSNorm; override if needed
     # (core_transformer_config_from_args may be affected by apply_layernorm_1p)
     config.layernorm_zero_centered_gamma = getattr(args, 'layernorm_zero_centered_gamma', True)
+    # This Megatron excludes tp_only_amax_red from the CLI; opt in via env to
+    # reduce FP8 amaxes over TP only (intra-node) instead of TP x DP.
+    if os.environ.get("FLAGSCALE_FP8_TP_ONLY_AMAX_RED", "0") == "1":
+        config.tp_only_amax_red = True
+        print_rank_0("FP8: amax reduction restricted to the tensor-parallel group.")
     use_te = args.transformer_impl == "transformer_engine"
     if not use_te:
         raise NotImplementedError("Qwen3.5 model is only implemented with TransformerEngine!")
@@ -152,6 +168,10 @@ def model_provider(
         vision_projector_config = None
 
     print_rank_0("building Qwen3.5 model in TE...")
+    if getattr(cur_platform, "_name", None) == "musa":
+        from flagscale.train.megatron.patches import apply_musa_qwen35_model_patches
+
+        apply_musa_qwen35_model_patches()
 
     # Language model spec: hybrid GDN + Attention
     language_layer_spec = get_qwen35_language_model_spec(config, vp_stage=vp_stage)

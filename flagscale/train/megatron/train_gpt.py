@@ -78,6 +78,13 @@ from megatron.training.utils import get_blend_and_blend_per_split, is_first_or_l
 
 cur_platform = get_platform()
 
+######### FlagScale Begin #########
+if getattr(cur_platform, "_name", None) == "musa":
+    from flagscale.train.megatron.patches import apply_musa_gpt_patches
+
+    apply_musa_gpt_patches()
+######### FlagScale End #########
+
 try:
     from megatron.post_training.arguments import add_modelopt_args
     from megatron.post_training.loss_func import loss_func as loss_func_modelopt
