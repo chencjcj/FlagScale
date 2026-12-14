@@ -1,0 +1,57 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Qwen3.6-35B-A3B LLM backbone training on MUSA (MTT S5000), 4 nodes x 8 GPUs.
+#
+# Required env vars:
+#   QWEN36_HF_PATH   HF checkpoint dir (tokenizer)
+#   QWEN36_LOAD      Megatron TP4 EP2 checkpoint from tools/checkpoint/qwen35 hf2meg
+#   QWEN36_DATA_PATH Megatron indexed text dataset prefix (no .bin/.idx)
+# Optional env vars:
+#   QWEN36_OUTPUT_DIR / QWEN36_HOSTFILE
+#
+# python run.py --config-path ./examples/qwen36/conf --config-name train_llm_musa action=run
+defaults:
+  - _self_
+  - train: 35b_a3b_llm_musa
+
+experiment:
+  exp_name: qwen36_35b_a3b_llm_musa
+  exp_dir: ${oc.env:QWEN36_OUTPUT_DIR,./outputs/qwen36_35b_a3b_llm_musa}
+  task:
+    type: train
+    backend: megatron
+    entrypoint: ./flagscale/train/megatron/train_qwen35.py
+  runner:
+    nnodes: 4
+    nproc_per_node: 8
+    hostfile: ${oc.env:QWEN36_HOSTFILE,./examples/qwen36/conf/hostfile.txt}
+    per_node_task: false
+    no_shared_fs: false
+    rdzv_backend: static
+  envs:
+    CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+    CUDA_DEVICE_MAX_CONNECTIONS: 1
+    MCCL_TOPO_ENHANCE: "0"
+    HYDRA_FULL_ERROR: "1"
+    OMP_NUM_THREADS: 4
+    PYTORCH_MUSA_ALLOC_CONF: expandable_segments:True
+    FLAGSCALE_MUSA_GDN_IMPL: fla
+    FLAGSCALE_MUSA_S5000_OPT: "1"
+
+action: run
+
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra
