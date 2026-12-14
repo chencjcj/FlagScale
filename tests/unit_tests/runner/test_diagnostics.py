@@ -60,7 +60,7 @@ def test_joint_diagnostics_are_noop_when_disabled():
         TraceLaunchConfig(enabled=False),
     )
 
-    assert command == "$cmd; sync"
+    assert command == "$cmd"
 
 
 def test_active_run_id_path_and_reading(tmp_path):
@@ -99,7 +99,8 @@ def test_command_body_preserves_exit_actions_and_clears_matching_active_run(tmp_
     assert "run-123" in command
     assert "rm -f" in command
     assert "diagnostics.active_run_id" in command
-    assert command.endswith("sync; exit \\$rc")
+    assert command.endswith("; exit \\$rc")
+    assert "sync" not in command
 
 
 def test_cleanup_only_removes_the_matching_run(tmp_path):

@@ -5,6 +5,8 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import List, Optional, Union
 
+import os
+
 import torch
 from torch import Tensor, nn
 
@@ -198,7 +200,19 @@ class LanguageTransformerBlock(TransformerBlock):
                     raise ValueError(f"Invalid recompute layer count {recompute_layers} for chunk {chunk}")
             checkpoint_activation = pp_rank in (getattr(self.config, "retained_swiglu_recompute_stages", None) or ())
             recompute_skip_num_layers = 0
+            # FlagScale: optionally keep core attention checkpointed on the layers that
+            # skip full recompute, so unfused attention does not keep its [b, h, s, s]
+            # scores/probs alive (opt-in via FLAGSCALE_BLOCK_RECOMPUTE_CORE_ATTN=1).
+            ckpt_core_attn = os.environ.get("FLAGSCALE_BLOCK_RECOMPUTE_CORE_ATTN", "0") == "1"
             for layer_idx in range(self.num_layers_per_pipeline_rank):
+                if ckpt_core_attn:
+                    attn = getattr(self.layers[layer_idx], "self_attention", None)
+                    if attn is not None and hasattr(attn, "checkpoint_core_attention"):
+                        attn.checkpoint_core_attention = not (
+                            recompute_skip_num_layers
+                            <= layer_idx
+                            < recompute_layers + recompute_skip_num_layers
+                        )
                 # Skip recomputation when input grad computation is not needed.
                 # Need to have at least one input tensor with gradient computation
                 # for re-enterant autograd engine.
@@ -223,6 +237,16 @@ class LanguageTransformerBlock(TransformerBlock):
                     hidden_states, context = custom(layer_idx, layer_idx + 1)(
                         hidden_states, attention_mask, context, context_mask, rotary_pos_emb
                     )
+
+                # Same per-layer deepstack injection as the uniform path above.
+                if visual_pos_masks is not None and deepstack_visual_embeds is not None:
+                    assert len(self.layers) >= len(deepstack_visual_embeds), f"First pipeline stage should have at least {len(self.layers)} layers for deepstack."
+                    if layer_idx < len(deepstack_visual_embeds):
+                        hidden_states = self._deepstack_process(
+                            hidden_states,
+                            visual_pos_masks,
+                            deepstack_visual_embeds[layer_idx],
+                        )
         else:
             raise ValueError("Invalid activation recompute method.")
 
@@ -337,12 +361,12 @@ class LanguageTransformerBlock(TransformerBlock):
             # Forward pass.
             if self.config.recompute_granularity == "full" and self.training:
                 if visual_pos_masks is not None or deepstack_visual_embeds is not None:
-                    assert (
+                    assert self.config.recompute_method == "block" or (
                         self.config.recompute_method == "uniform"
                         and self.config.recompute_num_layers == 1
                     ), (
-                        f"Only uniform recompute with recompute_num_layers=1 is supported "
-                        f"for full recompute when deepstack is enabled."
+                        f"Full recompute with deepstack requires recompute_method=block, "
+                        f"or uniform with recompute_num_layers=1."
                     )
                 hidden_states = self._checkpointed_forward(
                     hidden_states=hidden_states,
