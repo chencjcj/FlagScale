@@ -1417,8 +1417,12 @@ def validate_args(args, defaults={}):
             'residual connection in fp32 only supported when using fp16 or bf16.'
 
     if args.moe_grouped_gemm:
-        dc = cur_platform.get_device_capability()  # FlagScale Modify
-        assert dc[0] >= 8, "Unsupported compute capability for GroupedGEMM kernels."
+        # FlagScale Modify: compute-capability >= 8 is an NVIDIA/CUDA requirement.
+        # Non-CUDA backends (e.g. MUSA) use their own capability numbering, so the
+        # check does not apply to them.
+        if cur_platform.device_name() == "cuda":
+            dc = cur_platform.get_device_capability()
+            assert dc[0] >= 8, "Unsupported compute capability for GroupedGEMM kernels."
 
     if args.no_weight_decay_cond_type is not None:
         print_rank_0(
