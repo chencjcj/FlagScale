@@ -68,6 +68,7 @@ def initialize_megatron(
     if not allow_no_cuda:
         # Make sure cuda is available.
         assert cur_platform.is_available(), "Megatron requires CUDA."  # FlagScale Modify
+        cur_platform.apply_runtime_patches()  # FlagScale Modify
 
     args = get_args()
 
