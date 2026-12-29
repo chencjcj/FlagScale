@@ -1,7 +1,8 @@
 # Copyright (c) 2025, BAAI. All rights reserved.
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
-from contextlib import nullcontext
+import os
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import List, Optional, Union
 
@@ -60,6 +61,21 @@ else:
     LayerNormImpl = WrappedTorchNorm
 
 
+@contextmanager
+def _core_attention_checkpoint(layer, enabled):
+    attention = getattr(layer, "self_attention", None)
+    if enabled is None or not hasattr(attention, "checkpoint_core_attention"):
+        yield
+        return
+
+    previous = attention.checkpoint_core_attention
+    attention.checkpoint_core_attention = enabled
+    try:
+        yield
+    finally:
+        attention.checkpoint_core_attention = previous
+
+
 class LanguageTransformerBlock(TransformerBlock):
 
     def __init__(
@@ -93,7 +109,8 @@ class LanguageTransformerBlock(TransformerBlock):
     ):
         """Forward method with activation checkpointing."""
 
-        def custom(start: int, end: int):
+        def custom(start: int, end: int, checkpoint_core_attention: Optional[bool] = None):
+            # Capture this microbatch's policy for both forward and backward replay.
             def custom_forward(
                 hidden_states, attention_mask, context, context_mask, rotary_pos_emb
             ):
@@ -116,7 +133,9 @@ class LanguageTransformerBlock(TransformerBlock):
                     else:
                         inner_quantization_context = nullcontext()
 
-                    with inner_quantization_context:
+                    with inner_quantization_context, _core_attention_checkpoint(
+                        layer, checkpoint_core_attention
+                    ):
                         hidden_states, context = layer(
                             hidden_states=hidden_states,
                             attention_mask=attention_mask,
@@ -157,6 +176,15 @@ class LanguageTransformerBlock(TransformerBlock):
                     rotary_pos_emb,
                 )
 
+        def inject_visual_features(x, layer_idx):
+            if visual_pos_masks is None or deepstack_visual_embeds is None:
+                return x
+            if len(self.layers) < len(deepstack_visual_embeds):
+                raise ValueError("The first pipeline stage must cover all DeepStack layers")
+            if layer_idx >= len(deepstack_visual_embeds):
+                return x
+            return self._deepstack_process(x, visual_pos_masks, deepstack_visual_embeds[layer_idx])
+
         if self.config.recompute_method == 'uniform':
             # Uniformly divide the total number of Transformer layers and checkpoint
             # the input activation of each divided chunk.
@@ -168,17 +196,7 @@ class LanguageTransformerBlock(TransformerBlock):
                 )
                 hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
 
-                # NOTE: Assume that this is first pipeline stage that has at least three layers.
-                    #       The other stages will just pass None for visual_pos_masks and deepstack_visual_embeds.
-                if visual_pos_masks is not None and deepstack_visual_embeds is not None:
-                    assert len(self.layers) >= len(deepstack_visual_embeds), f"First pipeline stage should have at least {len(self.layers)} layers for deepstack."
-                    if layer_idx < len(deepstack_visual_embeds):
-                        hidden_states = self._deepstack_process(
-                            hidden_states,
-                            visual_pos_masks,
-                            deepstack_visual_embeds[layer_idx],
-                        )
-
+                hidden_states = inject_visual_features(hidden_states, layer_idx)
                 layer_idx = chunk_end
 
         elif self.config.recompute_method == 'block':
@@ -198,6 +216,10 @@ class LanguageTransformerBlock(TransformerBlock):
                     raise ValueError(f"Invalid recompute layer count {recompute_layers} for chunk {chunk}")
             checkpoint_activation = pp_rank in (getattr(self.config, "retained_swiglu_recompute_stages", None) or ())
             recompute_skip_num_layers = 0
+            # FlagScale: optionally keep core attention checkpointed on the layers that
+            # skip full recompute, so unfused attention does not keep its [b, h, s, s]
+            # scores/probs alive (opt-in via FLAGSCALE_BLOCK_RECOMPUTE_CORE_ATTN=1).
+            ckpt_core_attn = os.environ.get("FLAGSCALE_BLOCK_RECOMPUTE_CORE_ATTN", "0") == "1"
             for layer_idx in range(self.num_layers_per_pipeline_rank):
                 # Skip recomputation when input grad computation is not needed.
                 # Need to have at least one input tensor with gradient computation
@@ -205,24 +227,33 @@ class LanguageTransformerBlock(TransformerBlock):
                 # TODO: check if fp4 is supported in this case
                 if (self.config.fp8 or self.config.fp4) and not hidden_states.requires_grad:
                     recompute_skip_num_layers += 1
-                if (
-                    layer_idx >= recompute_skip_num_layers
-                    and layer_idx < recompute_layers + recompute_skip_num_layers
-                ):
-                    hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
+                full_recompute = (
+                    recompute_skip_num_layers
+                    <= layer_idx
+                    < recompute_layers + recompute_skip_num_layers
+                )
+                forward_layer = custom(
+                    layer_idx,
+                    layer_idx + 1,
+                    checkpoint_core_attention=not full_recompute if ckpt_core_attn else None,
+                )
+                if full_recompute:
+                    hidden_states, context = checkpoint_handler(forward_layer)
                 elif checkpoint_activation:
                     mlp = self._get_layer(layer_idx).mlp
                     mlp.checkpoint_swiglu = True
                     try:
-                        hidden_states, context = custom(layer_idx, layer_idx + 1)(
+                        hidden_states, context = forward_layer(
                             hidden_states, attention_mask, context, context_mask, rotary_pos_emb
                         )
                     finally:
                         mlp.checkpoint_swiglu = False
                 else:
-                    hidden_states, context = custom(layer_idx, layer_idx + 1)(
+                    hidden_states, context = forward_layer(
                         hidden_states, attention_mask, context, context_mask, rotary_pos_emb
                     )
+
+                hidden_states = inject_visual_features(hidden_states, layer_idx)
         else:
             raise ValueError("Invalid activation recompute method.")
 
@@ -337,12 +368,12 @@ class LanguageTransformerBlock(TransformerBlock):
             # Forward pass.
             if self.config.recompute_granularity == "full" and self.training:
                 if visual_pos_masks is not None or deepstack_visual_embeds is not None:
-                    assert (
+                    assert self.config.recompute_method == "block" or (
                         self.config.recompute_method == "uniform"
                         and self.config.recompute_num_layers == 1
                     ), (
-                        f"Only uniform recompute with recompute_num_layers=1 is supported "
-                        f"for full recompute when deepstack is enabled."
+                        f"Full recompute with deepstack requires recompute_method=block, "
+                        f"or uniform with recompute_num_layers=1."
                     )
                 hidden_states = self._checkpointed_forward(
                     hidden_states=hidden_states,
