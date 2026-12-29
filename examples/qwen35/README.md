@@ -1,5 +1,7 @@
 # Qwen3.5-4B：从下载数据到图文训练的逐步教程
 
+Qwen3.5-122B-A10B 的 S5000 纯文本性能测试见[独立示例](s5000/README.md)。
+
 本教程使用完整的 [Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B)，开启 1 层辅助 MTP 和 mRoPE，在 2 张 H100 80GB 上运行 TP=2、PP=1、BF16、512 token、global batch size 2 的短程图文训练。流程为：准备环境 → 下载模型和数据 → 提取 5000 条图文样本 → 制作 WebDataset 和 Energon 索引 → 检查数据 → 转换权重 → 训练 4 步 → 恢复到第 6 步 → 导出 HF 权重。
 
 所有命令从 FlagScale 仓库根目录执行，后续步骤在同一个 shell 中运行。完整模型短程验证结果见 [验证报告](validation_report.md)。

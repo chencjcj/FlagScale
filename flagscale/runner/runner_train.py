@@ -68,6 +68,10 @@ def _get_args_megatron(config: DictConfig):
     new_config_dict.update(config_dict["data"])
 
     ignore_keys = ["log_dir", "details_dir", "scripts_dir", "pids_dir", "straggler_dir"]
+    # A load-only benchmark must not save even on an early exit. The runner
+    # creates a default directory, so omitting the YAML key alone is insufficient.
+    if config.experiment.get("disable_checkpoint_save", False) is True:
+        ignore_keys.append("save")
     # Flatten the dictionary to a list of arguments
     args = flatten_dict_to_args(new_config_dict, ignore_keys)
 
