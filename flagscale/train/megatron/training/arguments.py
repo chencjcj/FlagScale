@@ -1416,7 +1416,8 @@ def validate_args(args, defaults={}):
         assert args.fp16 or args.bf16, \
             'residual connection in fp32 only supported when using fp16 or bf16.'
 
-    if args.moe_grouped_gemm:
+    # Check the vendor, not the torch device alias (some non-NVIDIA platforms expose CUDA).
+    if args.moe_grouped_gemm and cur_platform.platform_name() == "cuda":
         dc = cur_platform.get_device_capability()  # FlagScale Modify
         assert dc[0] >= 8, "Unsupported compute capability for GroupedGEMM kernels."
 
